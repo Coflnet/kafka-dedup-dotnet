@@ -123,11 +123,23 @@ namespace Coflnet.Kafka.Dedup
             replayEndTimestampUtc = hasReplayEndTimestamp ? configuredReplayEndTimestampUtc : null;
             tlsReload ??= TlsReloadMonitor.FromConfiguration(config, sourceKafkaSection, targetKafkaSection);
 
-            TimeSpan? lookback = hasSourceLookback ? sourceLookback : null;
-            while (await RunClientGeneration(db, consumerConfig, producerConfig, lookback, stopToken))
+            var clients = new KafkaClients(
+                lookback => BuildConsumer(consumerConfig, lookback),
+                () => new ProducerBuilder<string, Carrier>(producerConfig).SetValueSerializer(Serializer.Instance).Build());
+            await RunClientGenerations(db, clients, hasSourceLookback ? sourceLookback : null, stopToken);
+        }
+
+        /// <summary>Builds the Kafka clients; the consumer gets the lookback to apply on assignment (or null).</summary>
+        internal sealed record KafkaClients(Func<TimeSpan?, IConsumer<string, Carrier>> BuildConsumer, Func<IProducer<string, Carrier>> BuildProducer);
+
+        internal async Task RunClientGenerations(IDatabase db, KafkaClients clients, TimeSpan? lookback, CancellationToken stopToken)
+        {
+            var rebuilt = false;
+            while (await RunClientGeneration(db, clients, lookback, rebuilt, stopToken))
             {
                 // Rebuilt clients resume from the committed offsets; re-applying the lookback would replay.
                 lookback = null;
+                rebuilt = true;
             }
         }
 
@@ -135,10 +147,12 @@ namespace Coflnet.Kafka.Dedup
         /// Builds one consumer/producer pair and runs the dedup loop with it.
         /// </summary>
         /// <returns>true when the pair was released because the TLS client certificate changed and has to be rebuilt.</returns>
-        private async Task<bool> RunClientGeneration(IDatabase db, ConsumerConfig consumerConfig, ProducerConfig producerConfig, TimeSpan? lookback, CancellationToken stopToken)
+        private async Task<bool> RunClientGeneration(IDatabase db, KafkaClients clients, TimeSpan? lookback, bool rebuilt, CancellationToken stopToken)
         {
-            using var c = BuildConsumer(consumerConfig, lookback);
-            using var p = new ProducerBuilder<string, Carrier>(producerConfig).SetValueSerializer(Serializer.Instance).Build();
+            using var c = clients.BuildConsumer(lookback);
+            using var p = clients.BuildProducer();
+            if (rebuilt)
+                RecordTlsReload();
             c.Subscribe(sourceTopic);
             Console.WriteLine($"connected with {c.Name} {GroupId}");
             while (true)
@@ -213,7 +227,7 @@ namespace Coflnet.Kafka.Dedup
         /// cleanly. If the producer cannot be drained the old pair is kept and the reload retried later,
         /// so no produced-but-undelivered message is dropped by disposing the producer.
         /// </summary>
-        private bool TryReleaseForTlsReload(IConsumer<string, Carrier> c, IProducer<string, Carrier> p)
+        internal bool TryReleaseForTlsReload(IConsumer<string, Carrier> c, IProducer<string, Carrier> p)
         {
             var remainingMessages = p.Flush(TlsReloadFlushTimeout);
             if (remainingMessages > 0)
@@ -223,10 +237,30 @@ namespace Coflnet.Kafka.Dedup
                 return false;
             }
 
-            c.Close();
-            tlsReload.RecordReload();
-            Console.WriteLine($"Kafka TLS client certificate changed ({tlsReload.Describe()}); rebuilding consumer and producer.");
+            CloseForTlsReload(c);
             return true;
+        }
+
+        /// <summary>
+        /// Everything is committed and delivered at this point, so a failed Close only costs a slower
+        /// rebalance (the group waits for the session timeout); rebuilding is still the right move.
+        /// </summary>
+        private static void CloseForTlsReload(IConsumer<string, Carrier> c)
+        {
+            try
+            {
+                c.Close();
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"Closing the consumer for the Kafka TLS reload failed ({e.GetType().Name}: {e.Message}); rebuilding anyway.");
+            }
+        }
+
+        private void RecordTlsReload()
+        {
+            tlsReload.RecordReload();
+            Console.WriteLine($"Kafka TLS client certificate changed ({tlsReload.Describe()}); rebuilt consumer and producer.");
         }
 
         private static bool TryGetSourceLookback(out TimeSpan sourceLookback)

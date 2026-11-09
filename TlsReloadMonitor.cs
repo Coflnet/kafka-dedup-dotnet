@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
 using Microsoft.Extensions.Configuration;
 using Prometheus;
 
@@ -37,8 +38,8 @@ internal sealed class TlsFileChangeDetector
         if (!TryRead(out var material))
             return;
         acceptedFingerprint = material.Fingerprint;
-        if (TryValidate(material, out var summary, out _))
-            Summary = summary;
+        if (TryValidate(material, out var accepted, out _))
+            Accept(accepted);
     }
 
     public string Key => $"{certificatePath}|{keyPath}|{caPath}";
@@ -46,19 +47,28 @@ internal sealed class TlsFileChangeDetector
     /// <summary>Subject, expiry and certificate hash of the last accepted change (never key material).</summary>
     public string Summary { get; private set; } = "unknown certificate";
 
+    /// <summary>Expiry of the last accepted certificate; null while none was valid.</summary>
+    public DateTime? NotAfterUtc { get; private set; }
+
     public TlsMaterialChange Check()
     {
         if (!TryRead(out var material))
             return TlsMaterialChange.Invalid;
         if (material.Fingerprint == acceptedFingerprint)
             return TlsMaterialChange.Unchanged;
-        if (!TryValidate(material, out var summary, out var failure))
+        if (!TryValidate(material, out var accepted, out var failure))
             return ReportInvalid(material.Fingerprint, failure);
 
         acceptedFingerprint = material.Fingerprint;
         reportedInvalidFingerprint = null;
-        Summary = summary;
+        Accept(accepted);
         return TlsMaterialChange.Changed;
+    }
+
+    private void Accept(AcceptedCertificate accepted)
+    {
+        Summary = accepted.Summary;
+        NotAfterUtc = accepted.NotAfterUtc;
     }
 
     private TlsMaterialChange ReportInvalid(string fingerprint, string failure)
@@ -94,17 +104,18 @@ internal sealed class TlsFileChangeDetector
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    private static bool TryValidate(TlsMaterial material, out string summary, out string failure)
+    private static bool TryValidate(TlsMaterial material, out AcceptedCertificate accepted, out string failure)
     {
-        summary = null;
+        accepted = null;
         failure = null;
         try
         {
             EnsureCaParses(material.Ca);
             using var certificate = X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(material.Certificate), Encoding.UTF8.GetString(material.Key));
-            if (certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
+            var notAfterUtc = certificate.NotAfter.ToUniversalTime();
+            if (notAfterUtc <= DateTime.UtcNow)
                 throw new CryptographicException("certificate already expired");
-            summary = Describe(certificate);
+            accepted = new AcceptedCertificate(Describe(certificate), notAfterUtc);
             return true;
         }
         catch (Exception e) when (e is CryptographicException || e is ArgumentException)
@@ -135,18 +146,20 @@ internal sealed class TlsFileChangeDetector
     }
 
     private sealed record TlsMaterial(byte[] Certificate, byte[] Key, byte[] Ca, string Fingerprint);
+
+    private sealed record AcceptedCertificate(string Summary, DateTime NotAfterUtc);
 }
 
 /// <summary>
 /// Opt-in (<c>KAFKA:TLS:RELOAD_ON_CHANGE</c>) watcher that decides when the Kafka clients have to be
 /// rebuilt because their TLS client certificate was renewed. It is polled from the consume loop at
-/// the safe point between batches, so it is single-threaded by design.
+/// the safe point between batches; only the metric values are read from another (scrape) thread.
 /// </summary>
 internal sealed class TlsReloadMonitor
 {
     internal const string EnabledKey = "KAFKA:TLS:RELOAD_ON_CHANGE";
     internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromSeconds(30);
-    private static readonly Counter Reloads = Metrics.CreateCounter("kafka_dedup_tls_reloads_total", "How often the Kafka consumer and producer were rebuilt because the TLS client certificate changed");
+    internal static readonly Counter ReloadsTotal = Metrics.CreateCounter("kafka_dedup_tls_reloads_total", "How often the Kafka consumer and producer were rebuilt because the TLS client certificate changed");
 
     private readonly IReadOnlyList<TlsFileChangeDetector> detectors;
     private readonly TimeSpan pollInterval;
@@ -155,6 +168,7 @@ internal sealed class TlsReloadMonitor
     private DateTime reloadNotBeforeUtc = DateTime.MinValue;
     private bool reloadPending;
     private bool materialInvalid;
+    private long pendingSinceTicks; // 0 = nothing waiting; read by the scrape thread
 
     public TlsReloadMonitor(IReadOnlyList<TlsFileChangeDetector> detectors, TimeSpan pollInterval, Func<DateTime> utcNow)
     {
@@ -162,7 +176,16 @@ internal sealed class TlsReloadMonitor
         this.pollInterval = pollInterval;
         this.utcNow = utcNow;
         nextPollUtc = utcNow() + pollInterval;
+        // Created here, not statically, so the gauges only exist when reloading is enabled.
+        CertNotAfterSeconds = Metrics.CreateGauge("kafka_dedup_tls_cert_not_after_seconds", "Unix time of the notAfter of the TLS client certificate the current Kafka clients were built from (earliest of all watched certificates)");
+        ReloadPendingSeconds = Metrics.CreateGauge("kafka_dedup_tls_reload_pending_seconds", "Seconds a changed TLS client certificate has been waiting to be applied to the Kafka clients, 0 when none");
+        PublishAppliedCertificate();
+        PublishPending();
     }
+
+    internal Gauge CertNotAfterSeconds { get; }
+    internal Gauge ReloadPendingSeconds { get; }
+    internal int WatchedCertificates => detectors.Count;
 
     /// <returns>null when reloading is disabled or there is no client certificate to watch.</returns>
     public static TlsReloadMonitor FromConfiguration(IConfiguration config, params IConfiguration[] kafkaSections)
@@ -178,7 +201,10 @@ internal sealed class TlsReloadMonitor
         }
 
         Console.WriteLine($"Kafka TLS reload on change enabled for {detectors.Count} certificate(s), polling every {DefaultPollInterval.TotalSeconds:0}s.");
-        return new TlsReloadMonitor(detectors, DefaultPollInterval, () => DateTime.UtcNow);
+        var monitor = new TlsReloadMonitor(detectors, DefaultPollInterval, () => DateTime.UtcNow);
+        // Keeps the pending gauge growing even if the consume loop stops polling.
+        Metrics.DefaultRegistry.AddBeforeCollectCallback(monitor.PublishPending);
+        return monitor;
     }
 
     internal static bool IsEnabled(IConfiguration config) => bool.TryParse(config[EnabledKey], out var enabled) && enabled;
@@ -200,6 +226,7 @@ internal sealed class TlsReloadMonitor
     {
         var now = utcNow();
         PollIfDue(now);
+        PublishPending();
         if (!reloadPending || materialInvalid || bufferedMessages > 0 || now < reloadNotBeforeUtc)
             return false;
         reloadPending = false;
@@ -213,11 +240,29 @@ internal sealed class TlsReloadMonitor
         reloadNotBeforeUtc = utcNow() + pollInterval;
     }
 
-    public void RecordReload() => Reloads.Inc();
-
-    internal int WatchedCertificates => detectors.Count;
+    /// <summary>The clients were rebuilt from the accepted certificate files.</summary>
+    public void RecordReload()
+    {
+        ReloadsTotal.Inc();
+        Interlocked.Exchange(ref pendingSinceTicks, 0);
+        PublishAppliedCertificate();
+        PublishPending();
+    }
 
     public string Describe() => string.Join("; ", detectors.Select(d => d.Summary));
+
+    internal void PublishPending()
+    {
+        var since = Interlocked.Read(ref pendingSinceTicks);
+        var waited = since == 0 ? 0 : (utcNow() - new DateTime(since, DateTimeKind.Utc)).TotalSeconds;
+        ReloadPendingSeconds.Set(Math.Max(0, waited));
+    }
+
+    private void PublishAppliedCertificate()
+    {
+        var notAfter = detectors.Select(d => d.NotAfterUtc).Where(n => n.HasValue).Min();
+        CertNotAfterSeconds.Set(notAfter.HasValue ? new DateTimeOffset(notAfter.Value).ToUnixTimeSeconds() : 0);
+    }
 
     private void PollIfDue(DateTime now)
     {
@@ -229,5 +274,17 @@ internal sealed class TlsReloadMonitor
         var results = detectors.Select(d => d.Check()).ToList();
         materialInvalid = results.Contains(TlsMaterialChange.Invalid);
         reloadPending |= results.Contains(TlsMaterialChange.Changed);
+        TrackPendingSince(now);
+    }
+
+    /// <summary>An accepted change or a changed-but-invalid set both count as waiting to be applied.</summary>
+    private void TrackPendingSince(DateTime now)
+    {
+        if (!reloadPending && !materialInvalid)
+        {
+            Interlocked.Exchange(ref pendingSinceTicks, 0);
+            return;
+        }
+        Interlocked.CompareExchange(ref pendingSinceTicks, now.Ticks, 0);
     }
 }

@@ -11,7 +11,7 @@ using Confluent.Kafka;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 
-// DispatchProxy emits FakeConsumer into "ProxyBuilder"; it must see the internal Carrier type.
+// DispatchProxy emits FakeKafkaClient into "ProxyBuilder"; it must see the internal Carrier type.
 // Lives in a *.Tests.cs file, so it is compiled out of Release builds.
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("ProxyBuilder")]
 
@@ -25,6 +25,7 @@ public class TlsReloadMonitorTest
     private string keyPath;
     private string caPath;
     private DateTime now;
+    private (string Certificate, string Key) initialPair;
 
     [SetUp]
     public void SetUp()
@@ -34,7 +35,8 @@ public class TlsReloadMonitorTest
         certPath = Path.Combine(dir, "tls.crt");
         keyPath = Path.Combine(dir, "tls.key");
         caPath = Path.Combine(dir, "kafka-ca.crt");
-        WritePair(certPath, keyPath, NewPair("leaf-1"));
+        initialPair = NewPair("leaf-1");
+        WritePair(certPath, keyPath, initialPair);
         File.WriteAllText(caPath, NewPair("ca").Certificate);
         now = new DateTime(2026, 11, 9, 0, 0, 0, DateTimeKind.Utc);
     }
@@ -250,7 +252,7 @@ public class TlsReloadMonitorTest
         var monitor = NewMonitor();
         WritePair(certPath, keyPath, NewPair("leaf-2"));
         now += Interval;
-        var consumer = FakeConsumer.Create(out var fake);
+        var consumer = FakeKafkaClient.CreateConsumer(out var fake);
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10)); // safety net only
 
         var exit = await new Deduper(monitor).DedupBatch(null, consumer, null, stop.Token);
@@ -264,7 +266,7 @@ public class TlsReloadMonitorTest
     public async Task DedupLoopKeepsConsumingWhileCertificateIsUnchanged()
     {
         var monitor = NewMonitor();
-        var consumer = FakeConsumer.Create(out var fake);
+        var consumer = FakeKafkaClient.CreateConsumer(out var fake);
         using var stop = new CancellationTokenSource();
         fake.OnConsume = calls =>
         {
@@ -277,6 +279,147 @@ public class TlsReloadMonitorTest
 
         Assert.That(exit, Is.EqualTo(Deduper.DedupExit.Stopped));
         Assert.That(fake.ConsumeCalls, Is.GreaterThanOrEqualTo(20));
+    }
+
+    [Test]
+    public void NotAfterGaugeShowsTheCertificateTheClientsStartedWith()
+    {
+        var monitor = NewMonitor();
+        Assert.That(monitor.CertNotAfterSeconds.Value, Is.EqualTo(NotAfterSeconds(initialPair.Certificate)));
+        Assert.That(monitor.ReloadPendingSeconds.Value, Is.Zero);
+    }
+
+    [Test]
+    public void PendingGaugeCountsUntilTheReloadIsApplied()
+    {
+        var monitor = NewMonitor();
+        WritePair(certPath, keyPath, NewPair("leaf-2"));
+        now += Interval;
+        Assert.That(monitor.ShouldReloadNow(3), Is.False);
+        now += TimeSpan.FromSeconds(10);
+        monitor.PublishPending();
+        Assert.That(monitor.ReloadPendingSeconds.Value, Is.EqualTo(10));
+
+        Assert.That(monitor.ShouldReloadNow(0), Is.True);
+        now += TimeSpan.FromSeconds(5);
+        monitor.PublishPending();
+        Assert.That(monitor.ReloadPendingSeconds.Value, Is.EqualTo(15), "still waiting until the clients are rebuilt");
+
+        monitor.RecordReload();
+        Assert.That(monitor.ReloadPendingSeconds.Value, Is.Zero);
+    }
+
+    [Test]
+    public void PendingGaugeCountsTimeBlockedByAnInvalidSet()
+    {
+        var monitor = NewMonitor();
+        File.WriteAllText(certPath, NewPair("leaf-2").Certificate); // key never follows
+        now += Interval;
+        Assert.That(monitor.ShouldReloadNow(0), Is.False);
+        now += Interval;
+        Assert.That(monitor.ShouldReloadNow(0), Is.False);
+        Assert.That(monitor.ReloadPendingSeconds.Value, Is.EqualTo(Interval.TotalSeconds));
+        Assert.That(monitor.CertNotAfterSeconds.Value, Is.EqualTo(NotAfterSeconds(initialPair.Certificate)), "clients still use the old certificate");
+    }
+
+    [Test]
+    public void UndeliveredMessagesPostponeTheReloadWithoutClosingTheConsumer()
+    {
+        var monitor = NewMonitor();
+        WritePair(certPath, keyPath, NewPair("leaf-2"));
+        now += Interval;
+        Assert.That(monitor.ShouldReloadNow(0), Is.True);
+        var consumer = FakeKafkaClient.CreateConsumer(out var fakeConsumer);
+        var producer = FakeKafkaClient.CreateProducer(out var fakeProducer);
+        fakeProducer.FlushResult = 3;
+        var reloadsBefore = TlsReloadMonitor.ReloadsTotal.Value;
+
+        Assert.That(new Deduper(monitor).TryReleaseForTlsReload(consumer, producer), Is.False);
+
+        Assert.That(fakeConsumer.CallsTo("Close"), Is.Zero);
+        Assert.That(TlsReloadMonitor.ReloadsTotal.Value, Is.EqualTo(reloadsBefore));
+        Assert.That(monitor.ShouldReloadNow(0), Is.False, "retried only after the poll interval");
+        now += Interval;
+        Assert.That(monitor.ShouldReloadNow(0), Is.True);
+    }
+
+    [Test]
+    public async Task DrainedProducerClosesRebuildsAndRecordsTheReload()
+    {
+        var monitor = NewMonitor();
+        var renewed = NewPair("leaf-2");
+        WritePair(certPath, keyPath, renewed);
+        now += Interval;
+        var reloadsBefore = TlsReloadMonitor.ReloadsTotal.Value;
+
+        var run = await RunTwoGenerations(monitor, first => { });
+
+        Assert.That(run.Consumers, Has.Count.EqualTo(2));
+        Assert.That(run.Producers, Has.Count.EqualTo(2));
+        Assert.That(run.Lookbacks, Is.EqualTo(new TimeSpan?[] { TimeSpan.FromHours(1), null }), "a rebuilt consumer must not re-apply the lookback");
+        Assert.That(run.Consumers[0].CallsTo("Close"), Is.EqualTo(1));
+        Assert.That(run.Producers[0].CallsTo("Flush"), Is.EqualTo(1));
+        Assert.That(TlsReloadMonitor.ReloadsTotal.Value, Is.EqualTo(reloadsBefore + 1));
+        Assert.That(monitor.CertNotAfterSeconds.Value, Is.EqualTo(NotAfterSeconds(renewed.Certificate)));
+        Assert.That(monitor.ReloadPendingSeconds.Value, Is.Zero);
+    }
+
+    [Test]
+    public async Task FailingCloseDoesNotStopTheRebuild()
+    {
+        var monitor = NewMonitor();
+        WritePair(certPath, keyPath, NewPair("leaf-2"));
+        now += Interval;
+        var reloadsBefore = TlsReloadMonitor.ReloadsTotal.Value;
+
+        var run = await RunTwoGenerations(monitor, first => first.CloseFailure = new KafkaException(new Error(ErrorCode.Local_Transport)));
+
+        Assert.That(run.Consumers, Has.Count.EqualTo(2));
+        Assert.That(TlsReloadMonitor.ReloadsTotal.Value, Is.EqualTo(reloadsBefore + 1));
+    }
+
+    /// <summary>
+    /// Runs the generation loop with fake clients: the first generation hits the pending reload at
+    /// once, the second one stops the deduper on its first Consume.
+    /// </summary>
+    private static async Task<GenerationRun> RunTwoGenerations(TlsReloadMonitor monitor, Action<FakeKafkaClient> configureFirstConsumer)
+    {
+        var run = new GenerationRun();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10)); // safety net only
+        var clients = new Deduper.KafkaClients(
+            lookback =>
+            {
+                run.Lookbacks.Add(lookback);
+                var consumer = FakeKafkaClient.CreateConsumer(out var fake);
+                if (run.Consumers.Count == 0)
+                    configureFirstConsumer(fake);
+                else
+                    fake.OnConsume = _ => stop.Cancel();
+                run.Consumers.Add(fake);
+                return consumer;
+            },
+            () =>
+            {
+                var producer = FakeKafkaClient.CreateProducer(out var fake);
+                run.Producers.Add(fake);
+                return producer;
+            });
+
+        await new Deduper(monitor).RunClientGenerations(null, clients, TimeSpan.FromHours(1), stop.Token);
+        return run;
+    }
+
+    private sealed class GenerationRun
+    {
+        public List<FakeKafkaClient> Consumers { get; } = new();
+        public List<FakeKafkaClient> Producers { get; } = new();
+        public List<TimeSpan?> Lookbacks { get; } = new();
+    }
+
+    private static double NotAfterSeconds(string certificatePem)
+    {
+        using var certificate = X509Certificate2.CreateFromPem(certificatePem);
+        return new DateTimeOffset(certificate.NotAfter.ToUniversalTime()).ToUnixTimeSeconds();
     }
 
     private TlsReloadMonitor NewMonitor(params TlsFileChangeDetector[] extra)
@@ -323,29 +466,48 @@ public class TlsReloadMonitorTest
     private static extern int rename(string oldPath, string newPath);
 }
 
-/// <summary>Minimal IConsumer stand-in: every Consume returns no message.</summary>
-public class FakeConsumer : DispatchProxy
+/// <summary>
+/// DispatchProxy stand-in for IConsumer/IProducer: Consume returns no message, Flush returns
+/// <see cref="FlushResult"/>, Close can be made to throw, everything else returns a default.
+/// </summary>
+public class FakeKafkaClient : DispatchProxy
 {
-    public int ConsumeCalls { get; private set; }
-    public Action<int> OnConsume { get; set; }
+    private readonly Dictionary<string, int> calls = new();
 
-    internal static IConsumer<string, Carrier> Create(out FakeConsumer fake)
+    public Action<int> OnConsume { get; set; }
+    public int FlushResult { get; set; }
+    public Exception CloseFailure { get; set; }
+    public int ConsumeCalls => CallsTo("Consume");
+
+    public int CallsTo(string method) => calls.GetValueOrDefault(method);
+
+    internal static IConsumer<string, Carrier> CreateConsumer(out FakeKafkaClient fake) => Create<IConsumer<string, Carrier>>(out fake);
+
+    internal static IProducer<string, Carrier> CreateProducer(out FakeKafkaClient fake) => Create<IProducer<string, Carrier>>(out fake);
+
+    private static T Create<T>(out FakeKafkaClient fake)
     {
-        var consumer = Create<IConsumer<string, Carrier>, FakeConsumer>();
-        fake = (FakeConsumer)(object)consumer;
-        return consumer;
+        var client = Create<T, FakeKafkaClient>();
+        fake = (FakeKafkaClient)(object)client;
+        return client;
     }
 
     protected override object Invoke(MethodInfo targetMethod, object[] args)
     {
-        if (targetMethod.Name == nameof(IConsumer<string, Carrier>.Consume))
-        {
-            ConsumeCalls++;
-            OnConsume?.Invoke(ConsumeCalls);
+        var count = calls[targetMethod.Name] = CallsTo(targetMethod.Name) + 1;
+        if (targetMethod.Name == "Consume")
+            OnConsume?.Invoke(count);
+        if (targetMethod.Name == "Close" && CloseFailure != null)
+            throw CloseFailure;
+        if (targetMethod.Name == "Flush" && targetMethod.ReturnType == typeof(int))
+            return FlushResult;
+        return DefaultOf(targetMethod.ReturnType);
+    }
+
+    private static object DefaultOf(Type type)
+    {
+        if (type == typeof(void) || !type.IsValueType)
             return null;
-        }
-        if (targetMethod.ReturnType == typeof(void))
-            return null;
-        throw new NotSupportedException($"{targetMethod.Name} is not expected during the dedup loop test");
+        return Activator.CreateInstance(type);
     }
 }

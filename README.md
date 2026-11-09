@@ -33,7 +33,15 @@ Is done via environment variables. Following options are available:
 * SOURCE_END_TIMESTAMP_UTC (optional) - when set, consumption stops before the first source record at or after the provided UTC timestamp.
 
 ### TLS certificate renewal
-librdkafka reads the TLS files only when a client is created. With `KAFKA__TLS__RELOAD_ON_CHANGE=true` the deduper checks the configured certificate, key and CA files (source and target) every 30 seconds by SHA-256 of their content, so the kubelet's atomic symlink swap of a mounted Secret is detected. On a change it waits for the safe point between batches, lets all in-flight batches finish and commit, flushes the producer, closes the consumer (leaving the group cleanly) and rebuilds both clients from the same configuration without restarting. A certificate that does not match its key, or a file that does not parse, is ignored and re-checked on the next poll. Rebuilt consumers resume from the committed offsets (`SOURCE_LOOKBACK_HOURS` is not re-applied). Each reload logs one line and increments `kafka_dedup_tls_reloads_total`.
+librdkafka reads the TLS files only when a client is created. With `KAFKA__TLS__RELOAD_ON_CHANGE=true` the deduper checks the configured certificate, key and CA files (source and target) every 30 seconds by SHA-256 of their content, so the kubelet's atomic symlink swap of a mounted Secret is detected. On a change it waits for the safe point between batches, lets all in-flight batches finish and commit, flushes the producer, closes the consumer (leaving the group cleanly) and rebuilds both clients from the same configuration without restarting. A certificate that does not match its key, or a file that does not parse, is ignored and re-checked on the next poll. Rebuilt consumers resume from the committed offsets (`SOURCE_LOOKBACK_HOURS` is not re-applied). Each reload logs one line and increments `kafka_dedup_tls_reloads_total`. If the consumer fails to close, the error is logged and the clients are rebuilt anyway.
+
+While reloading is enabled two gauges show a stuck reload:
+* `kafka_dedup_tls_cert_not_after_seconds` - unix time of the notAfter of the certificate the current clients were built from (the earliest one when source and target use different certificates). Set at startup and after every rebuild.
+* `kafka_dedup_tls_reload_pending_seconds` - how long a changed certificate has been waiting to be applied, including time blocked by a set that does not validate yet; 0 when nothing is waiting.
+
+Requirements and caveats:
+* Mount the certificate Secret as a directory volume, **not with `subPath`**. The kubelet never updates `subPath` mounts, so the deduper would never see a renewed certificate.
+* Combining `KAFKA__TLS__RELOAD_ON_CHANGE` with `SOURCE_LOOKBACK_HOURS` in a consumer group with several replicas makes the *other* replicas re-apply the lookback on the rebalance each reload causes (the reloading replica itself resumes from committed offsets). Use lookback only for single-replica replay jobs when reloading is on.
 
 ### Backlog Recovery
 The deduper will process and forward messages up to 24 hours old. Entire batches older than 24 hours are dropped and their offsets are committed.
