@@ -11,6 +11,7 @@ Is done via environment variables. Following options are available:
 * KAFKA__TLS__KEY_LOCATION (or SOURCE_KAFKA__TLS__KEY_LOCATION)
 * KAFKA__USERNAME (or SOURCE_KAFKA__USERNAME)
 * KAFKA__PASSWORD (or SOURCE_KAFKA__PASSWORD)
+* KAFKA__TLS__RELOAD_ON_CHANGE (optional, default: false) - see [TLS certificate renewal](#tls-certificate-renewal)
 * SOURCE_KAFKA__AUTO_OFFSET_RESET (default: earliest, options: earliest/latest)
 * SOURCE_TOPIC
 
@@ -30,6 +31,9 @@ Is done via environment variables. Following options are available:
 * GROUP_ID (default: deduper)
 * SOURCE_LOOKBACK_HOURS (optional) - when set, assigned consumer partitions start at the offset closest to `now - lookback` instead of the committed/stored offset.
 * SOURCE_END_TIMESTAMP_UTC (optional) - when set, consumption stops before the first source record at or after the provided UTC timestamp.
+
+### TLS certificate renewal
+librdkafka reads the TLS files only when a client is created. With `KAFKA__TLS__RELOAD_ON_CHANGE=true` the deduper checks the configured certificate, key and CA files (source and target) every 30 seconds by SHA-256 of their content, so the kubelet's atomic symlink swap of a mounted Secret is detected. On a change it waits for the safe point between batches, lets all in-flight batches finish and commit, flushes the producer, closes the consumer (leaving the group cleanly) and rebuilds both clients from the same configuration without restarting. A certificate that does not match its key, or a file that does not parse, is ignored and re-checked on the next poll. Rebuilt consumers resume from the committed offsets (`SOURCE_LOOKBACK_HOURS` is not re-applied). Each reload logs one line and increments `kafka_dedup_tls_reloads_total`.
 
 ### Backlog Recovery
 The deduper will process and forward messages up to 24 hours old. Entire batches older than 24 hours are dropped and their offsets are committed.

@@ -67,11 +67,12 @@ namespace Coflnet.Kafka.Dedup
 
             // TLS material is read from files by librdkafka; verify the files actually exist.
             CheckFile("Kafka TLS CA   (KAFKA__TLS__CA_LOCATION)", Get("KAFKA__TLS__CA_LOCATION"), required: hasKey, problems,
-                howto: "Mount the redpanda ConfigMap at /tls/cm (ca.crt).");
+                howto: "Mount the Kafka CA, e.g. the trust bundle at /pki/trust/kafka-ca.crt (legacy: redpanda ConfigMap at /tls/cm/ca.crt).");
             CheckFile("Kafka TLS cert (KAFKA__TLS__CERTIFICATE_LOCATION)", Get("KAFKA__TLS__CERTIFICATE_LOCATION"), required: hasKey, problems,
-                howto: "Mount the redpanda ConfigMap at /tls/cm (skyblock.crt).");
+                howto: "Mount the Kafka client certificate, e.g. the cert-manager Secret at /pki/client/tls.crt (legacy: /tls/cm/skyblock.crt).");
             CheckFile("Kafka TLS key  (KAFKA__TLS__KEY_LOCATION)", Get("KAFKA__TLS__KEY_LOCATION"), required: false, problems,
-                howto: "Mount the redpanda Secret at /tls/secret (skyblock.key).");
+                howto: "Mount the Kafka client key, e.g. the cert-manager Secret at /pki/client/tls.key (legacy: /tls/secret/skyblock.key).");
+            ReportTlsReload(hasKey);
 
             // --- Informational -----------------------------------------------------------
             Console.WriteLine($"Topics  : {Get("SOURCE_TOPIC") ?? "?"} -> {Get("TARGET_TOPIC") ?? "?"}  (batch {Get("BATCH_SIZE") ?? "50"}, group {Get("GROUP_ID") ?? "deduper"})");
@@ -95,6 +96,18 @@ namespace Coflnet.Kafka.Dedup
             Console.Error.WriteLine("                check the [OpenBao] log lines above for the reason.");
             Console.Error.WriteLine("========================================================================");
             return false;
+        }
+
+        private static void ReportTlsReload(bool hasKey)
+        {
+            if (!IsTrue(Get("KAFKA__TLS__RELOAD_ON_CHANGE")))
+            {
+                Console.WriteLine("  TLS reload on change: off (certificate files are read once at startup)");
+                return;
+            }
+            Console.WriteLine(hasKey
+                ? "  TLS reload on change: on (consumer and producer are rebuilt when the certificate files change)"
+                : "  TLS reload on change: on, but no KAFKA__TLS__KEY_LOCATION is set — nothing to reload");
         }
 
         private static void Require(string key, List<string> problems, string description, bool secretBacked = false)

@@ -36,6 +36,8 @@ namespace Coflnet.Kafka.Dedup
         private ConcurrentDictionary<TopicPartition, byte> CompletedReplayPartitions = new ConcurrentDictionary<TopicPartition, byte>();
         private List<Task> InFlightBatches = new List<Task>();
         private bool ForwardOnly = false;
+        private TlsReloadMonitor tlsReload;
+        private static readonly TimeSpan TlsReloadFlushTimeout = TimeSpan.FromSeconds(60);
 
 
         Action<DeliveryReport<string, Carrier>> handler = r =>
@@ -54,6 +56,15 @@ namespace Coflnet.Kafka.Dedup
                 else
                     MessagesError.Inc();
             };
+
+        public Deduper()
+        {
+        }
+
+        internal Deduper(TlsReloadMonitor tlsReload)
+        {
+            this.tlsReload = tlsReload;
+        }
 
         public ConnectionMultiplexer RedisConnection { get; private set; }
         public async Task Run(CancellationToken stopToken)
@@ -107,52 +118,115 @@ namespace Coflnet.Kafka.Dedup
             // Option to disable deduplication and forward messages as-is
             var forwardOnlyValue = GetSetting("FORWARD_ONLY") ?? GetSetting("DISABLE_DEDUP") ?? "false";
             ForwardOnly = forwardOnlyValue.Equals("true", StringComparison.OrdinalIgnoreCase) || forwardOnlyValue == "1";
-            var consumerBuilder = new ConsumerBuilder<string, Carrier>(consumerConfig)
-                .SetValueDeserializer(Deserializer.Instance);
             var hasSourceLookback = TryGetSourceLookback(out var sourceLookback);
             var hasReplayEndTimestamp = TryGetSourceEndTimestamp(out var configuredReplayEndTimestampUtc);
             replayEndTimestampUtc = hasReplayEndTimestamp ? configuredReplayEndTimestampUtc : null;
+            tlsReload ??= TlsReloadMonitor.FromConfiguration(config, sourceKafkaSection, targetKafkaSection);
 
-            if (hasSourceLookback && hasReplayEndTimestamp)
+            TimeSpan? lookback = hasSourceLookback ? sourceLookback : null;
+            while (await RunClientGeneration(db, consumerConfig, producerConfig, lookback, stopToken))
             {
-                consumerBuilder.SetPartitionsAssignedHandler((consumer, partitions) => ResolveReplayAssignments(consumer, partitions, sourceLookback, configuredReplayEndTimestampUtc));
+                // Rebuilt clients resume from the committed offsets; re-applying the lookback would replay.
+                lookback = null;
             }
-            else if (hasSourceLookback)
-            {
-                consumerBuilder.SetPartitionsAssignedHandler((consumer, partitions) => ResolveReplayOffsets(consumer, partitions, sourceLookback));
-            }
-            else if (hasReplayEndTimestamp)
-            {
-                consumerBuilder.SetPartitionsAssignedHandler((consumer, partitions) => ConfigureReplayEndOffsets(consumer, partitions, configuredReplayEndTimestampUtc));
-            }
+        }
 
-            using (var c = consumerBuilder.Build())
+        /// <summary>
+        /// Builds one consumer/producer pair and runs the dedup loop with it.
+        /// </summary>
+        /// <returns>true when the pair was released because the TLS client certificate changed and has to be rebuilt.</returns>
+        private async Task<bool> RunClientGeneration(IDatabase db, ConsumerConfig consumerConfig, ProducerConfig producerConfig, TimeSpan? lookback, CancellationToken stopToken)
+        {
+            using var c = BuildConsumer(consumerConfig, lookback);
+            using var p = new ProducerBuilder<string, Carrier>(producerConfig).SetValueSerializer(Serializer.Instance).Build();
+            c.Subscribe(sourceTopic);
+            Console.WriteLine($"connected with {c.Name} {GroupId}");
+            while (true)
             {
-                using (var p = new ProducerBuilder<string, Carrier>(producerConfig).SetValueSerializer(Serializer.Instance).Build())
+                var exit = await DedupUntilExit(db, c, p, stopToken);
+                if (exit != DedupExit.TlsReload)
                 {
-                    c.Subscribe(sourceTopic);
-                    Console.WriteLine($"connected with {c.Name} {GroupId}");
-                    try
-                    {
-                        await DedupBatch(db, c, p, stopToken);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                    }
-                    if (replayEndTimestampUtc.HasValue && HasReachedReplayEnd())
-                        Console.WriteLine("Replay cutoff reached. Skipping consumer close because offsets were already committed during batch processing.");
-                    else
-                    {
-                        Console.WriteLine("Closing consumer.");
-                        c.Close();
-                    }
-
-                    Console.WriteLine("Flushing producer.");
-                    var remainingMessages = p.Flush(TimeSpan.FromSeconds(15));
-                    Console.WriteLine($"Producer flush complete. Remaining messages: {remainingMessages}.");
-                    Console.WriteLine("stopping");
+                    ShutDown(c, p);
+                    return false;
                 }
+                if (TryReleaseForTlsReload(c, p))
+                    return !stopToken.IsCancellationRequested;
             }
+        }
+
+        private async Task<DedupExit> DedupUntilExit(IDatabase db, IConsumer<string, Carrier> c, IProducer<string, Carrier> p, CancellationToken stopToken)
+        {
+            try
+            {
+                return await DedupBatch(db, c, p, stopToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return DedupExit.Stopped;
+            }
+        }
+
+        private IConsumer<string, Carrier> BuildConsumer(ConsumerConfig consumerConfig, TimeSpan? lookback)
+        {
+            var consumerBuilder = new ConsumerBuilder<string, Carrier>(consumerConfig)
+                .SetValueDeserializer(Deserializer.Instance);
+            AttachAssignmentHandler(consumerBuilder, lookback);
+            return consumerBuilder.Build();
+        }
+
+        private void AttachAssignmentHandler(ConsumerBuilder<string, Carrier> consumerBuilder, TimeSpan? lookback)
+        {
+            var replayEnd = replayEndTimestampUtc;
+            if (lookback.HasValue && replayEnd.HasValue)
+            {
+                consumerBuilder.SetPartitionsAssignedHandler((consumer, partitions) => ResolveReplayAssignments(consumer, partitions, lookback.Value, replayEnd.Value));
+                return;
+            }
+            if (lookback.HasValue)
+            {
+                consumerBuilder.SetPartitionsAssignedHandler((consumer, partitions) => ResolveReplayOffsets(consumer, partitions, lookback.Value));
+                return;
+            }
+            if (replayEnd.HasValue)
+                consumerBuilder.SetPartitionsAssignedHandler((consumer, partitions) => ConfigureReplayEndOffsets(consumer, partitions, replayEnd.Value));
+        }
+
+        private void ShutDown(IConsumer<string, Carrier> c, IProducer<string, Carrier> p)
+        {
+            if (replayEndTimestampUtc.HasValue && HasReachedReplayEnd())
+                Console.WriteLine("Replay cutoff reached. Skipping consumer close because offsets were already committed during batch processing.");
+            else
+            {
+                Console.WriteLine("Closing consumer.");
+                c.Close();
+            }
+
+            Console.WriteLine("Flushing producer.");
+            var remainingMessages = p.Flush(TimeSpan.FromSeconds(15));
+            Console.WriteLine($"Producer flush complete. Remaining messages: {remainingMessages}.");
+            Console.WriteLine("stopping");
+        }
+
+        /// <summary>
+        /// Runs after every in-flight batch has finished and committed. Delivers everything still queued
+        /// in the producer (the old certificate is still valid for hours), then leaves the consumer group
+        /// cleanly. If the producer cannot be drained the old pair is kept and the reload retried later,
+        /// so no produced-but-undelivered message is dropped by disposing the producer.
+        /// </summary>
+        private bool TryReleaseForTlsReload(IConsumer<string, Carrier> c, IProducer<string, Carrier> p)
+        {
+            var remainingMessages = p.Flush(TlsReloadFlushTimeout);
+            if (remainingMessages > 0)
+            {
+                Console.WriteLine($"Kafka TLS reload postponed: {remainingMessages} messages still undelivered after {TlsReloadFlushTimeout.TotalSeconds:0}s flush; keeping the current clients.");
+                tlsReload.Postpone();
+                return false;
+            }
+
+            c.Close();
+            tlsReload.RecordReload();
+            Console.WriteLine($"Kafka TLS client certificate changed ({tlsReload.Describe()}); rebuilding consumer and producer.");
+            return true;
         }
 
         private static bool TryGetSourceLookback(out TimeSpan sourceLookback)
@@ -260,16 +334,26 @@ namespace Coflnet.Kafka.Dedup
             Console.WriteLine($"Will stop {partitions.Count} partitions at {sourceEndTimestampUtc:o}.");
         }
 
+        internal enum DedupExit { Stopped, TlsReload }
+
         private string lastKey;
         private int a = 0;
 
-        public async Task DedupBatch(IDatabase db, IConsumer<string, Carrier> c, IProducer<string, Carrier> p, CancellationToken stopToken)
+        public async Task<DedupExit> DedupBatch(IDatabase db, IConsumer<string, Carrier> c, IProducer<string, Carrier> p, CancellationToken stopToken)
         {
             var batch = new List<ConsumeResult<string, Carrier>>();
+            var exit = DedupExit.Stopped;
             while (!stopToken.IsCancellationRequested)
             {
                 if (FatalError)
                     throw new Exception("Fatal error in kafka, abording to preserve data");
+                // Safe point for a TLS reload: nothing consumed is waiting to be dispatched. Batches that
+                // are already in flight finish and commit through the still-open consumer below.
+                if (IsTlsReloadDue(batch))
+                {
+                    exit = DedupExit.TlsReload;
+                    break;
+                }
                 try
                 {
                     if (HasReachedReplayEnd())
@@ -357,6 +441,12 @@ namespace Coflnet.Kafka.Dedup
 
             await WaitForInFlightBatches();
             Console.WriteLine("Finished waiting for in-flight batches.");
+            return exit;
+        }
+
+        private bool IsTlsReloadDue(List<ConsumeResult<string, Carrier>> batch)
+        {
+            return tlsReload != null && tlsReload.ShouldReloadNow(batch.Count);
         }
         SemaphoreSlim semaphore = new SemaphoreSlim(20);
         SemaphoreSlim removalLock = new SemaphoreSlim(1);
